@@ -58,8 +58,8 @@ button { cursor: pointer; }
   position: sticky; top: 0; z-index: 30;
   display: flex; align-items: center; gap: 28px;
   padding: 18px 36px;
-  background: linear-gradient(to bottom, rgba(8, 7, 13, 0.92), rgba(8, 7, 13, 0.72));
-  backdrop-filter: blur(14px);
+  /* no backdrop blur: it would re-blur the moving canvas every frame */
+  background: rgba(8, 7, 13, 0.94);
   border-bottom: 1px solid var(--line);
 }
 .logo { font-family: var(--serif); font-style: italic; font-size: 26px; letter-spacing: -0.01em; position: relative; padding-right: 8px; }
@@ -107,10 +107,9 @@ em, .accent { font-family: var(--serif); font-style: italic; color: #b3a6ff; }
 .hero-copy p { color: var(--text-2); max-width: 400px; margin: 16px 0 0; font-size: 14px; }
 
 .card {
-  background: rgba(17, 15, 26, 0.82);
+  background: rgba(17, 15, 26, 0.94); /* opaque instead of backdrop blur, which re-renders every canvas frame */
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
-  backdrop-filter: blur(16px);
   box-shadow: 0 20px 60px -20px rgba(0, 0, 0, 0.7);
 }
 .side-card { position: absolute; top: 30px; right: 30px; width: 380px; padding: 20px 22px; max-height: calc(100% - 110px); overflow: auto; }

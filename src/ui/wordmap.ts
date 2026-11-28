@@ -35,10 +35,67 @@ const NEUTRAL = '#cfcbe0';
 const OTHER_CLUSTER = '#8a86a0';
 const endId = (e: string | WNode) => (typeof e === 'string' ? e : e.id);
 const linkKey = (a: string, b: string) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+const rgbaCache = new Map<string, string>();
 const rgba = (hex: string, a: number) => {
-  const n = parseInt(hex.slice(1), 16);
-  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+  const key = hex + Math.round(a * 100);
+  let v = rgbaCache.get(key);
+  if (!v) {
+    if (rgbaCache.size > 5000) rgbaCache.clear();
+    const n = parseInt(hex.slice(1), 16);
+    v = `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${Math.round(a * 100) / 100})`;
+    rgbaCache.set(key, v);
+  }
+  return v;
 };
+
+/**
+ * Pre-rendered glow for a colour, with the same falloff as a per-node radial gradient (core colour out to
+ * 0.4r, then fading to nothing at the glow radius). `scale` < 1 when the glow is capped on screen, so the
+ * bright core keeps its size relative to the node. Colours are quantised so tweens don't flood the cache.
+ */
+const glowCache = new Map<string, HTMLCanvasElement>();
+function glowSprite(hex: string, big: boolean, scale: number): HTMLCanvasElement {
+  const n = parseInt(hex.slice(1), 16);
+  const q = (v: number) => Math.min(255, Math.round(v / 12) * 12);
+  const rgb = [q(n >> 16), q((n >> 8) & 255), q(n & 255)];
+  const s = Math.max(0.05, Math.round(scale * 20) / 20);
+  const key = `${rgb.join(',')}|${big ? 1 : 0}|${s}`;
+  let c = glowCache.get(key);
+  if (c) return c;
+  if (glowCache.size > 800) glowCache.clear();
+  const size = 128, R = size / 2;
+  c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d')!;
+  const inner = Math.min(0.9, 0.4 / (big ? 5.5 : 3.4) / s);
+  const col = (al: number) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${al})`;
+  const g = ctx.createRadialGradient(R, R, 0, R, R, R);
+  g.addColorStop(0, col(big ? 0.6 : 0.32));
+  g.addColorStop(inner, col(big ? 0.6 : 0.32));
+  g.addColorStop(inner + (1 - inner) * 0.35, col(big ? 0.18 : 0.07));
+  g.addColorStop(1, col(0));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  glowCache.set(key, c);
+  return c;
+}
+
+/** Pill text widths at a 10px font, measured once per word. */
+const pillCache = new Map<string, { ww: number; cw: number }>();
+function pillMetrics(ctx: CanvasRenderingContext2D, word: string, count: string): { ww: number; cw: number } {
+  const key = word + '\u0000' + count;
+  let m = pillCache.get(key);
+  if (!m) {
+    const font = ctx.font;
+    ctx.font = '500 10px "Geist Mono Variable", monospace';
+    const ww = ctx.measureText(word).width;
+    ctx.font = '10px "Geist Mono Variable", monospace';
+    m = { ww, cw: ctx.measureText(count).width };
+    ctx.font = font;
+    pillCache.set(key, m);
+  }
+  return m;
+}
 /** d3 interpolators return rgb() strings; normalise to hex so rgba() above works. */
 const toHex = (c: string) => {
   if (c.startsWith('#')) return c;
@@ -211,6 +268,7 @@ export class WordMap {
       next.set(n.id, node);
     }
     this.nodes = next;
+    this.byRank = [...next.values()].sort((p, q) => q.rank - p.rank); // small first, so big labels end on top
     this.clusterOf = new Map([...next.values()].map((n) => [n.id, n.community]));
 
     const born = new Map<string, number>();
@@ -340,12 +398,26 @@ export class WordMap {
   };
 
   // ---------- painting ----------
+  //
+  // Performance: everything per-frame is computed once in frame() (focus set, viewport bounds), glows are
+  // cached sprites (no gradient objects per node per frame) capped in on-screen size, off-screen nodes
+  // and labels are skipped, and text is drawn in batches so the canvas font is set a handful of times.
 
-  /** Per-frame tweening (runs before nodes are drawn), plus fading ghosts of removed words. */
+  private f: Set<string> | null = null;
+  private center: string | undefined;
+  private view = { x0: -Infinity, y0: -Infinity, x1: Infinity, y1: Infinity };
+  private byRank: WNode[] = [];
+
+  /** Per-frame tweening and caches (runs before links and nodes are drawn), plus fading ghosts. */
   private frame(ctx: CanvasRenderingContext2D): void {
     const now = performance.now();
     this.dt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
+    this.center = this.selected ?? this.hover?.id;
+    this.f = this.computeFocus();
+    const p0 = this.fg.screen2GraphCoords(0, 0), p1 = this.fg.screen2GraphCoords(this.el.clientWidth, this.el.clientHeight);
+    this.view = { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y };
+
     const a = reduceMotion ? 1 : 1 - Math.exp(-this.dt * 7); // exponential approach, frame-rate independent
     for (const n of this.nodes.values()) {
       n.dr += (n.r - n.dr) * a;
@@ -366,24 +438,29 @@ export class WordMap {
     ctx.globalAlpha = 1;
   }
 
-  private focus(): Set<string> | null {
-    const center = this.selected ?? this.hover?.id ?? null;
-    if (center) return new Set([center, ...(this.adj.get(center) ?? [])]);
+  private visible(x: number, y: number, pad: number): boolean {
+    const v = this.view;
+    return x + pad >= v.x0 && x - pad <= v.x1 && y + pad >= v.y0 && y - pad <= v.y1;
+  }
+
+  private computeFocus(): Set<string> | null {
+    if (this.center) return new Set([this.center, ...(this.adj.get(this.center) ?? [])]);
     if (this.community !== null) return new Set([...this.nodes.values()].filter((n) => n.community === this.community).map((n) => n.id));
     return null;
   }
 
   private isFocusLink(l: WLink): boolean {
-    const center = this.selected ?? this.hover?.id;
-    return !!center && (endId(l.source) === center || endId(l.target) === center);
+    const c = this.selected ?? this.hover?.id;
+    return !!c && (endId(l.source) === c || endId(l.target) === c);
   }
 
   private linkColor(l: WLink): string {
     const s = this.nodes.get(endId(l.source));
     const color = s?.color || NEUTRAL;
-    const fade = Math.min(1, (performance.now() - l.born) / 900);
+    const age = performance.now() - l.born;
+    const fade = age >= 900 ? 1 : age / 900;
     if (this.isFocusLink(l)) return rgba('#e8ffb0', 0.75 * fade);
-    const f = this.focus();
+    const f = this.f;
     if (f && !(f.has(endId(l.source)) && f.has(endId(l.target)))) return rgba(color, 0.03 * fade);
     return rgba(color, (0.1 + l.norm * 0.32) * fade);
   }
@@ -419,35 +496,29 @@ export class WordMap {
   private paintNode(n: WNode, ctx: CanvasRenderingContext2D, k: number): void {
     const x = n.x!, y = n.y!;
     if (!Number.isFinite(x) || !Number.isFinite(y) || n.dr < 0.3) return;
-    const f = this.focus();
-    const inFocus = !f || f.has(n.id);
-    const isCenter = n.id === (this.selected ?? this.hover?.id);
+    const isCenter = n.id === this.center;
+    const big = n.rank < 10 || isCenter;
     const r = n.dr;
+    // glow, capped near 150 css px on screen so zooming in doesn't fill the screen with additive blending
+    const full = r * (big ? 5.5 : 3.4);
+    const gr = Math.min(full, Math.max(150 / k, r * 2.6)); // but always a visible halo around the core
+    if (!this.visible(x, y, Math.max(gr, r * 3))) return;
+    const inFocus = !this.f || this.f.has(n.id);
     ctx.globalAlpha = (inFocus ? 1 : 0.12) * n.vis;
 
-    // glow
-    const big = n.rank < 10 || isCenter;
-    const gr = r * (big ? 5.5 : 3.4);
     ctx.globalCompositeOperation = 'lighter';
-    const g = ctx.createRadialGradient(x, y, r * 0.4, x, y, gr);
-    g.addColorStop(0, rgba(n.color, big ? 0.6 : 0.32));
-    g.addColorStop(0.35, rgba(n.color, big ? 0.18 : 0.07));
-    g.addColorStop(1, rgba(n.color, 0));
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(x, y, gr, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.drawImage(glowSprite(n.color, big, gr / full), x - gr, y - gr, gr * 2, gr * 2);
     ctx.globalCompositeOperation = 'source-over';
 
     // rings around the biggest words
     if (n.rank < 3 || isCenter) {
       ctx.strokeStyle = rgba(n.color, 0.22);
       ctx.lineWidth = 1 / k;
-      for (const m of [1.9, 2.9]) {
-        ctx.beginPath();
-        ctx.arc(x, y, r * m, 0, Math.PI * 2);
-        ctx.stroke();
-      }
+      ctx.beginPath();
+      ctx.arc(x, y, r * 1.9, 0, Math.PI * 2);
+      ctx.moveTo(x + r * 2.9, y);
+      ctx.arc(x, y, r * 2.9, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
     // core
@@ -466,62 +537,63 @@ export class WordMap {
 
   /** Labels go on top of every node: pills for the top words and the focus set, plain text as you zoom in. */
   private paintLabels(ctx: CanvasRenderingContext2D, k: number): void {
-    const f = this.focus();
-    const center = this.selected ?? this.hover?.id;
+    const f = this.f;
+    const center = this.center;
     const a = reduceMotion ? 1 : 1 - Math.exp(-this.dt * 9);
-    const ns = [...this.nodes.values()].filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y)).sort((p, q) => q.rank - p.rank);
     const pills: WNode[] = [];
-    for (const n of ns) {
+    ctx.font = `${10.5 / k}px "Geist Variable", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = rgba('#d9d5e8', f ? 0.95 : 0.6);
+    for (const n of this.byRank) {
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
       const inFocus = !f || f.has(n.id);
       const wantPill = n.id === center || (f ? inFocus && (f.size < 40 || n.rank < 14) : n.rank < 14);
       n.la += ((wantPill ? 1 : 0) - n.la) * a;
+      if (!this.visible(n.x!, n.y!, 160 / k)) continue;
       if (n.la > 0.02 && n.id !== center) pills.push(n);
       if (wantPill || !inFocus || n.rank >= 45 * k * k) continue;
       ctx.globalAlpha = (1 - n.la) * n.vis;
-      ctx.font = `${10.5 / k}px "Geist Variable", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillStyle = rgba('#d9d5e8', f ? 0.95 : 0.6);
       ctx.fillText(n.id, n.x!, n.y! + n.dr + 3 / k);
     }
-    for (const n of pills) {
-      ctx.globalAlpha = n.la * n.vis;
-      this.pill(ctx, n, k, false);
-    }
+    this.pills(ctx, pills, k, false);
     const c = center ? this.nodes.get(center) : undefined;
-    if (c?.x !== undefined) {
-      ctx.globalAlpha = 1;
-      this.pill(ctx, c, k, true);
-    }
+    if (c?.x !== undefined) this.pills(ctx, [c], k, true);
     ctx.globalAlpha = 1;
   }
 
-  private pill(ctx: CanvasRenderingContext2D, n: WNode, k: number, strong: boolean): void {
-    const fs = 10 / k;
-    const word = n.id.toUpperCase();
-    const count = fmt(n.count);
-    ctx.font = `500 ${fs}px "Geist Mono Variable", monospace`;
-    const ww = ctx.measureText(word).width;
-    ctx.font = `${fs}px "Geist Mono Variable", monospace`;
-    const cw = ctx.measureText(count).width;
+  /** Draw pill labels in three batched passes (backgrounds, words, counts) to keep font switches down. */
+  private pills(ctx: CanvasRenderingContext2D, ns: WNode[], k: number, strong: boolean): void {
+    if (!ns.length) return;
     const padX = 7 / k, gap = 6 / k, h = 18 / k;
-    const w = padX * 2 + ww + gap + cw;
-    const x = n.x! + n.dr + 7 / k, y = n.y! - h / 2;
-    ctx.fillStyle = strong ? 'rgba(30,26,44,0.95)' : 'rgba(14,12,22,0.86)';
-    ctx.strokeStyle = strong ? rgba(n.color, 0.9) : 'rgba(255,255,255,0.14)';
+    const geo = ns.map((n) => {
+      const m = pillMetrics(ctx, n.id.toUpperCase(), fmt(n.count));
+      return { n, ww: m.ww / k, cw: m.cw / k, x: n.x! + n.dr + 7 / k, alpha: strong ? 1 : n.la * n.vis };
+    });
     ctx.lineWidth = 1 / k;
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, h, h / 2);
-    ctx.fill();
-    ctx.stroke();
+    for (const g of geo) {
+      ctx.globalAlpha = g.alpha;
+      ctx.fillStyle = strong ? 'rgba(30,26,44,0.95)' : 'rgba(14,12,22,0.86)';
+      ctx.strokeStyle = strong ? rgba(g.n.color, 0.9) : 'rgba(255,255,255,0.14)';
+      ctx.beginPath();
+      ctx.roundRect(g.x, g.n.y! - h / 2, padX * 2 + g.ww + gap + g.cw, h, h / 2);
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
+    ctx.font = `500 ${10 / k}px "Geist Mono Variable", monospace`;
     ctx.fillStyle = '#f3f1f8';
-    ctx.font = `500 ${fs}px "Geist Mono Variable", monospace`;
-    ctx.fillText(word, x + padX, n.y! + 0.5 / k);
+    for (const g of geo) {
+      ctx.globalAlpha = g.alpha;
+      ctx.fillText(g.n.id.toUpperCase(), g.x + padX, g.n.y! + 0.5 / k);
+    }
+    ctx.font = `${10 / k}px "Geist Mono Variable", monospace`;
     ctx.fillStyle = '#8f8aa3';
-    ctx.font = `${fs}px "Geist Mono Variable", monospace`;
-    ctx.fillText(count, x + padX + ww + gap, n.y! + 0.5 / k);
+    for (const g of geo) {
+      ctx.globalAlpha = g.alpha;
+      ctx.fillText(fmt(g.n.count), g.x + padX + g.ww + gap, g.n.y! + 0.5 / k);
+    }
   }
 
   private tipHtml(n: WNode): string {
