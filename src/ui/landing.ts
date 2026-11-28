@@ -34,7 +34,6 @@ export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], 
       <div class="copy">
         <div class="logo">atlas</div>
         <h1>Your chats,<em>mapped as one living system.</em></h1>
-        <p>Drop a Telegram chat export to see the words you share, how they cluster, who says what, and how it all shifts over the months. It runs entirely in this browser tab. Nothing is uploaded.</p>
         <div class="drop" id="drop">
           <div class="ico">✦</div>
           <div><div class="t">Drop an export folder here</div><div class="s">JSON (result.json) or HTML (messages.html…) export of one chat</div></div>
@@ -45,12 +44,7 @@ export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], 
         </div>
         <div class="samples-row" id="samples"></div>
         <div class="status" id="status"></div>
-        <div class="how">
-          <div><b>01 · EXPORT</b>Telegram Desktop → chat name → More → Export chat history. Untick Photos, pick JSON.</div>
-          <div><b>02 · DROP</b>Drop the result.json it saves (or the whole folder). HTML exports work too.</div>
-          <div><b>03 · EXPLORE</b>Drag the months, click words, compare people. Close the tab and it is gone.</div>
-        </div>
-        <div class="landing-foot"><i class="dot"></i>Processed locally · no network requests · nothing stored</div>
+        <div class="landing-foot"><i class="dot"></i>Processed on your own device<span class="sep">|</span><a href="https://github.com/TeoTzeShuen/telegramdataviz" target="_blank" rel="noopener">GitHub</a></div>
       </div>
       <div class="art"><canvas id="art"></canvas><div class="guide-host" id="guide"></div></div>
       <input type="file" id="dir-input" webkitdirectory multiple hidden />
