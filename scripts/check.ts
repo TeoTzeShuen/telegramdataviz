@@ -1,5 +1,5 @@
 // Dev helper: run the sample exports through parse -> prepare -> analyze -> word graph and print a summary.
-// Usage: npm run check [-- <folder> ...]   (defaults to samplesetdm and samplesetgroup)
+// Usage: npm run check [-- <folder> ...]   (defaults to every sampleset* folder; `npm run sample` makes fake ones)
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DOMParser } from 'linkedom';
@@ -11,7 +11,13 @@ import { buildWordGraph } from '../src/stats/wordgraph';
 (globalThis as unknown as { DOMParser: unknown }).DOMParser = DOMParser;
 
 const root = resolve(import.meta.dirname, '..');
-const dirs = process.argv.slice(2).length ? process.argv.slice(2).map((d) => resolve(d)) : ['samplesetdm', 'samplesetgroup'].map((d) => join(root, d));
+const dirs = process.argv.slice(2).length
+  ? process.argv.slice(2).map((d) => resolve(d))
+  : readdirSync(root).filter((d) => d.startsWith('sampleset') && statSync(join(root, d)).isDirectory()).sort().map((d) => join(root, d));
+if (!dirs.length) {
+  console.log('No sampleset* folders found. Run `npm run sample` to generate fake ones.');
+  process.exit(1);
+}
 
 for (const dir of dirs) {
   const files = readdirSync(dir).filter((f) => statSync(join(dir, f)).isFile() && /\.(html|json)$/i.test(f))
