@@ -1,0 +1,6 @@
+node_modules/
+dist/
+# personal chat exports: never commit
+samplesetdm/
+samplesetgroup/
+sampleset*/

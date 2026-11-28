@@ -1,0 +1,560 @@
+// The hero: a glowing force-directed word co-occurrence network on canvas (force-graph / d3-force).
+//
+// Animation notes: clusters keep a stable identity (colour + anchor) across range changes by matching
+// them to the previous clusters by shared words; sizes, colours and label opacity are tweened per frame;
+// words that leave fade out as "ghosts" and new words/links fade in. Wheel zoom is our own smooth,
+// cursor-anchored zoom (d3-zoom's ctrl+wheel steps are 10x too big).
+import { forceCollide, forceX, forceY, interpolateLab } from 'd3';
+import ForceGraph from 'force-graph';
+import { PALETTE, type Prepared } from '../stats/prepare';
+import type { WordGraph, WordLink, WordNode } from '../stats/wordgraph';
+import { fmt, esc } from './format';
+import { hideTip, showTip, tipRow } from './tooltip';
+
+export type ColorMode = 'cluster' | 'speaker';
+
+interface WNode extends WordNode {
+  x?: number; y?: number; vx?: number; vy?: number; fx?: number; fy?: number;
+  r: number;        // target radius
+  dr: number;       // displayed radius (tweened)
+  vis: number;      // displayed opacity 0..1 (fade in)
+  la: number;       // pill label opacity (tweened)
+  rank: number;
+  color: string;    // displayed colour (tweened)
+  c0: string; c1: string; ct: number; // colour tween from c0 to c1, progress ct 0..1
+}
+interface WLink extends Omit<WordLink, 'source' | 'target'> {
+  source: string | WNode;
+  target: string | WNode;
+  norm: number;
+  born: number;
+}
+interface Ghost { x: number; y: number; r: number; color: string; vis: number }
+
+const NEUTRAL = '#cfcbe0';
+const OTHER_CLUSTER = '#8a86a0';
+const endId = (e: string | WNode) => (typeof e === 'string' ? e : e.id);
+const linkKey = (a: string, b: string) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+const rgba = (hex: string, a: number) => {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+};
+/** d3 interpolators return rgb() strings; normalise to hex so rgba() above works. */
+const toHex = (c: string) => {
+  if (c.startsWith('#')) return c;
+  const m = c.match(/\d+/g)!.map(Number);
+  return '#' + m.slice(0, 3).map((x) => x.toString(16).padStart(2, '0')).join('');
+};
+const ease = (t: number) => 1 - Math.pow(1 - t, 3);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+export class WordMap {
+  private fg: ForceGraph<WNode, WLink>;
+  private nodes = new Map<string, WNode>();
+  private links: WLink[] = [];
+  private linkBorn = new Map<string, number>();
+  private ghosts: Ghost[] = [];
+  private adj = new Map<string, Set<string>>();
+  private hover: WNode | null = null;
+  private selected: string | null = null;
+  private community: number | null = null;
+  private mode: ColorMode = 'cluster';
+  private fitted = false;
+  private lastFrame = performance.now();
+  private dt = 0.016;
+  /** word -> stable cluster id from the previous data, so clusters keep colour and position. */
+  private clusterOf = new Map<string, number>();
+  private spread = 200;
+  // smooth wheel zoom
+  private targetK: number | null = null;
+  private zoomAt = { x: 0, y: 0 };
+  private zoomRaf = 0;
+
+  constructor(private el: HTMLElement, private prep: Prepared, private onSelect: (word: string | null) => void) {
+    drawStars(el.parentElement!.querySelector<HTMLCanvasElement>('canvas.stars')!);
+    this.fg = new ForceGraph<WNode, WLink>(el)
+      .backgroundColor('rgba(0,0,0,0)')
+      .autoPauseRedraw(false)
+      .nodeId('id')
+      .nodeVal((n) => n.r * n.r)
+      .nodeRelSize(1)
+      .nodeCanvasObject((n, ctx, k) => this.paintNode(n, ctx, k))
+      .nodePointerAreaPaint((n, color, ctx) => {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(n.x!, n.y!, n.dr + 4, 0, Math.PI * 2);
+        ctx.fill();
+      })
+      .onRenderFramePre((ctx) => this.frame(ctx))
+      .onRenderFramePost((ctx, k) => this.paintLabels(ctx, k))
+      .linkCurvature(0.18)
+      .linkColor((l) => this.linkColor(l))
+      .linkWidth((l) => (this.isFocusLink(l) ? 1.4 : 0.35 + l.norm * 1.1))
+      .linkDirectionalParticles((l) => (this.isFocusLink(l) ? 2 : 0))
+      .linkDirectionalParticleWidth(2.6)
+      .linkDirectionalParticleSpeed(0.006)
+      .linkDirectionalParticleColor(() => '#e8ffb0')
+      .cooldownTicks(500)
+      .d3AlphaDecay(0.018)
+      .d3VelocityDecay(0.45)
+      // d3-zoom keeps drag-to-pan; wheel and double-click zoom are handled by us
+      .enableZoomInteraction((e: MouseEvent) => e.type !== 'wheel' && e.type !== 'dblclick')
+      .onNodeHover((n) => {
+        this.hover = n ?? null;
+        el.style.cursor = n ? 'pointer' : 'grab';
+        if (!n) hideTip();
+      })
+      .onNodeClick((n) => this.onSelect(n.id === this.selected ? null : n.id))
+      .onBackgroundClick(() => this.onSelect(null))
+      .onEngineStop(() => {
+        if (!this.fitted) {
+          this.fitted = true;
+          this.fit(1200);
+        }
+      });
+    el.addEventListener('mousemove', (e) => {
+      if (this.hover) showTip(e, this.tipHtml(this.hover));
+    });
+    el.addEventListener('mouseleave', hideTip);
+    el.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
+
+    const same = (l: WLink) => (l.source as WNode).community === (l.target as WNode).community;
+    this.fg.d3Force('charge')!.strength((n: WNode) => -28 - n.r * 6).distanceMax(320);
+    this.fg.d3Force('link')!
+      .distance((l: WLink) => (same(l) ? 18 + (1 - l.norm) * 40 : 110))
+      .strength((l: WLink) => (same(l) ? 0.25 + l.norm * 0.5 : 0.015));
+    this.fg.d3Force('collide', forceCollide<WNode>((n) => n.r + 3));
+    // no centring force: it re-centres the whole graph in one jump whenever words come and go;
+    // the cluster anchors below keep it centred instead
+    this.fg.d3Force('center', null);
+    // speed limit: force-graph fully reheats on every data change, so cap how far a node may move per
+    // tick (after all forces have run) and nodes glide to their new places instead of snapping
+    this.fg.onEngineTick(() => this.limitSpeed(3));
+    // each cluster is pulled toward its own anchor so the communities read as separate constellations
+    this.fg.d3Force('x', forceX<WNode>((n) => this.anchor(n.community)[0]).strength(0.07));
+    this.fg.d3Force('y', forceY<WNode>((n) => this.anchor(n.community)[1]).strength(0.07));
+
+    new ResizeObserver(() => this.fg.width(el.clientWidth).height(el.clientHeight)).observe(el);
+    if (import.meta.env.DEV) (window as unknown as { __wordmap: unknown }).__wordmap = this; // for browser checks
+  }
+
+  /** Anchor for a stable cluster id: sunflower spiral, low ids (the biggest clusters at first) near the middle. */
+  private anchor(c: number): [number, number] {
+    if (c === 0) return [0, 0];
+    const r = this.spread * Math.sqrt((c + 0.3) / 12);
+    const a = c * 2.39996;
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  }
+
+  /** Map this graph's Louvain communities onto the previous stable ids by shared (count-weighted) words. */
+  private stableClusters(g: WordGraph): Map<number, number> {
+    const overlap = new Map<string, number>();
+    const size = new Map<number, number>();
+    for (const n of g.nodes) {
+      size.set(n.community, (size.get(n.community) ?? 0) + n.count);
+      const prev = this.clusterOf.get(n.id);
+      if (prev !== undefined) {
+        const k = `${n.community}:${prev}`;
+        overlap.set(k, (overlap.get(k) ?? 0) + n.count);
+      }
+    }
+    const map = new Map<number, number>();
+    const used = new Set<number>();
+    const pairs = [...overlap].map(([k, v]) => { const [c, d] = k.split(':').map(Number); return { c, d, v }; }).sort((a, b) => b.v - a.v);
+    for (const p of pairs) if (!map.has(p.c) && !used.has(p.d)) { map.set(p.c, p.d); used.add(p.d); }
+    let free = 0;
+    for (const [c] of [...size].filter(([c]) => !map.has(c)).sort((a, b) => b[1] - a[1])) {
+      while (used.has(free)) free++;
+      map.set(c, free);
+      used.add(free);
+    }
+    return map;
+  }
+
+  setData(g: WordGraph): void {
+    const now = performance.now();
+    this.spread = 16 * Math.sqrt(Math.max(60, g.nodes.length)) * 1.15;
+    const stable = this.stableClusters(g);
+    const max = Math.max(1, ...g.nodes.map((n) => n.count));
+    const ranked = [...g.nodes].sort((a, b) => b.count - a.count);
+    const rank = new Map(ranked.map((n, i) => [n.id, i]));
+    const maxW = Math.max(1e-9, ...g.links.map((l) => l.weight));
+    this.adj = new Map(g.nodes.map((n) => [n.id, new Set<string>()]));
+    for (const l of g.links) {
+      this.adj.get(l.source)!.add(l.target);
+      this.adj.get(l.target)!.add(l.source);
+    }
+
+    // words that disappear fade out where they are
+    const keep = new Set(g.nodes.map((n) => n.id));
+    for (const [id, n] of this.nodes) {
+      if (!keep.has(id) && Number.isFinite(n.x) && Number.isFinite(n.y)) this.ghosts.push({ x: n.x!, y: n.y!, r: n.dr, color: n.color, vis: n.vis });
+    }
+
+    const next = new Map<string, WNode>();
+    for (const n of g.nodes) {
+      const old = this.nodes.get(n.id);
+      const community = stable.get(n.community)!;
+      const node = Object.assign(old ?? ({ dr: 0, vis: 0, la: 0, color: '', c0: '', c1: '', ct: 1 } as unknown as WNode), n, {
+        community,
+        r: 2.6 + 15 * Math.sqrt(n.count / max),
+        rank: rank.get(n.id)!,
+      });
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+        // spawn new words next to a neighbour that is already placed, else at their cluster's anchor
+        const nb = [...this.adj.get(n.id)!].map((id) => this.nodes.get(id)).find((x) => Number.isFinite(x?.x) && Number.isFinite(x?.y));
+        const [ax, ay] = nb ? [nb.x!, nb.y!] : this.anchor(community);
+        node.x = ax + (Math.random() - 0.5) * 30;
+        node.y = ay + (Math.random() - 0.5) * 30;
+        node.vx = node.vy = 0;
+      }
+      next.set(n.id, node);
+    }
+    this.nodes = next;
+    this.clusterOf = new Map([...next.values()].map((n) => [n.id, n.community]));
+
+    const born = new Map<string, number>();
+    this.links = g.links.map((l) => {
+      const key = linkKey(l.source, l.target);
+      const b = this.linkBorn.get(key) ?? now;
+      born.set(key, b);
+      return { ...l, norm: l.weight / maxW, born: b };
+    });
+    this.linkBorn = born;
+
+    this.recolor();
+    if (this.selected && !this.nodes.has(this.selected)) this.selected = null;
+    this.fg.graphData({ nodes: [...this.nodes.values()], links: this.links });
+  }
+
+  setMode(mode: ColorMode): void {
+    this.mode = mode;
+    this.recolor();
+  }
+
+  select(word: string | null): void {
+    this.selected = word;
+    const n = word ? this.nodes.get(word) : null;
+    if (n?.x !== undefined) {
+      const k = Math.max(this.fg.zoom(), 1.6);
+      // keep the node clear of the side card on the right
+      this.fg.centerAt(n.x + 180 / k, n.y, 900);
+      this.fg.zoom(k, 900);
+    }
+  }
+
+  highlightCommunity(c: number | null): void {
+    this.community = c;
+  }
+
+  has(word: string): boolean {
+    return this.nodes.has(word);
+  }
+
+  neighbours(word: string): string[] {
+    return [...(this.adj.get(word) ?? [])].sort((a, b) => (this.nodes.get(b)?.count ?? 0) - (this.nodes.get(a)?.count ?? 0));
+  }
+
+  /** Zoom buttons: same smooth zoom as the wheel, around the middle of the map. */
+  zoomBy(f: number): void {
+    this.zoomTo((this.targetK ?? this.fg.zoom()) * f, this.el.clientWidth / 2, this.el.clientHeight / 2);
+  }
+
+  /** Fit the network into the free area between the overlays. */
+  fit(ms = 800): void {
+    const ns = [...this.nodes.values()].filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
+    if (!ns.length) return;
+    const W = this.el.clientWidth, H = this.el.clientHeight;
+    const x0 = Math.min(...ns.map((n) => n.x! - n.r)), x1 = Math.max(...ns.map((n) => n.x! + n.r));
+    const y0 = Math.min(...ns.map((n) => n.y! - n.r)), y1 = Math.max(...ns.map((n) => n.y! + n.r));
+    // free area: right of the headline/controls, left of the side card, above the scrubber
+    const left = Math.min(360, W * 0.25), right = W - 420, top = 40, bottom = H - 100;
+    const k = Math.min((right - left) / (x1 - x0), (bottom - top) / (y1 - y0), 3);
+    const sx = (left + right) / 2, sy = (top + bottom) / 2; // where the bbox centre should land on screen
+    this.fg.zoom(k, ms);
+    this.fg.centerAt((x0 + x1) / 2 + (W / 2 - sx) / k, (y0 + y1) / 2 + (H / 2 - sy) / k, ms);
+  }
+
+  clusterInfo(): { c: number; color: string; label: string }[] {
+    const byC = new Map<number, WNode[]>();
+    for (const n of this.nodes.values()) byC.set(n.community, [...(byC.get(n.community) ?? []), n]);
+    const total = (ns: WNode[]) => ns.reduce((s, n) => s + n.count, 0);
+    return [...byC].sort((a, b) => total(b[1]) - total(a[1])).slice(0, 8).map(([c, ns]) => ({
+      c,
+      color: PALETTE[c] ?? OTHER_CLUSTER,
+      label: ns.sort((a, b) => b.count - a.count).slice(0, 3).map((n) => n.id).join(' · '),
+    }));
+  }
+
+  private limitSpeed(max: number): void {
+    for (const n of this.nodes.values()) {
+      const p = n as WNode & { px?: number; py?: number };
+      if (p.px !== undefined && p.fx === undefined) {
+        const dx = n.x! - p.px, dy = n.y! - p.py!;
+        const d = Math.hypot(dx, dy);
+        if (d > max) {
+          const s = max / d;
+          n.x = p.px + dx * s;
+          n.y = p.py! + dy * s;
+          n.vx! *= s;
+          n.vy! *= s;
+        }
+      }
+      p.px = n.x;
+      p.py = n.y;
+    }
+  }
+
+  // ---------- zoom ----------
+
+  private onWheel(e: WheelEvent): void {
+    if (!(e.ctrlKey || e.metaKey)) return; // plain wheel scrolls the page
+    e.preventDefault();
+    const rect = this.el.getBoundingClientRect();
+    const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    // trackpad pinch sends many small deltas, a mouse wheel ~100 per notch (≈ 11% per notch)
+    const rate = Math.abs(dy) < 30 ? 0.01 : 0.0012;
+    this.zoomTo((this.targetK ?? this.fg.zoom()) * Math.exp(-dy * rate), e.clientX - rect.left, e.clientY - rect.top);
+  }
+
+  private zoomTo(k: number, sx: number, sy: number): void {
+    this.targetK = Math.max(0.15, Math.min(14, k));
+    this.zoomAt = { x: sx, y: sy };
+    if (!this.zoomRaf) this.zoomRaf = requestAnimationFrame(this.zoomStep);
+  }
+
+  private zoomStep = () => {
+    const t = this.targetK!;
+    const k = this.fg.zoom();
+    const next = reduceMotion ? t : k * Math.pow(t / k, 0.2); // ease in log space
+    const before = this.fg.screen2GraphCoords(this.zoomAt.x, this.zoomAt.y);
+    this.fg.zoom(next);
+    const after = this.fg.screen2GraphCoords(this.zoomAt.x, this.zoomAt.y);
+    const c = this.fg.centerAt();
+    this.fg.centerAt(c.x + before.x - after.x, c.y + before.y - after.y); // keep the point under the cursor still
+    if (Math.abs(Math.log(t / next)) > 0.002) this.zoomRaf = requestAnimationFrame(this.zoomStep);
+    else {
+      this.zoomRaf = 0;
+      this.targetK = null;
+    }
+  };
+
+  // ---------- painting ----------
+
+  /** Per-frame tweening (runs before nodes are drawn), plus fading ghosts of removed words. */
+  private frame(ctx: CanvasRenderingContext2D): void {
+    const now = performance.now();
+    this.dt = Math.min(0.05, (now - this.lastFrame) / 1000);
+    this.lastFrame = now;
+    const a = reduceMotion ? 1 : 1 - Math.exp(-this.dt * 7); // exponential approach, frame-rate independent
+    for (const n of this.nodes.values()) {
+      n.dr += (n.r - n.dr) * a;
+      n.vis += (1 - n.vis) * a;
+      if (n.ct < 1) {
+        n.ct = Math.min(1, n.ct + (reduceMotion ? 1 : this.dt * 2.2));
+        n.color = toHex(interpolateLab(n.c0, n.c1)(ease(n.ct)));
+      }
+    }
+    this.ghosts = this.ghosts.filter((g) => (g.vis -= this.dt * 2.5) > 0.02);
+    for (const g of this.ghosts) {
+      ctx.globalAlpha = g.vis * 0.8;
+      ctx.fillStyle = g.color;
+      ctx.beginPath();
+      ctx.arc(g.x, g.y, g.r * (0.6 + 0.4 * g.vis), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private focus(): Set<string> | null {
+    const center = this.selected ?? this.hover?.id ?? null;
+    if (center) return new Set([center, ...(this.adj.get(center) ?? [])]);
+    if (this.community !== null) return new Set([...this.nodes.values()].filter((n) => n.community === this.community).map((n) => n.id));
+    return null;
+  }
+
+  private isFocusLink(l: WLink): boolean {
+    const center = this.selected ?? this.hover?.id;
+    return !!center && (endId(l.source) === center || endId(l.target) === center);
+  }
+
+  private linkColor(l: WLink): string {
+    const s = this.nodes.get(endId(l.source));
+    const color = s?.color || NEUTRAL;
+    const fade = Math.min(1, (performance.now() - l.born) / 900);
+    if (this.isFocusLink(l)) return rgba('#e8ffb0', 0.75 * fade);
+    const f = this.focus();
+    if (f && !(f.has(endId(l.source)) && f.has(endId(l.target)))) return rgba(color, 0.03 * fade);
+    return rgba(color, (0.1 + l.norm * 0.32) * fade);
+  }
+
+  private recolor(): void {
+    const people = this.prep.people;
+    for (const n of this.nodes.values()) {
+      let c: string;
+      if (this.mode === 'cluster') {
+        c = PALETTE[n.community] ?? OTHER_CLUSTER;
+      } else if (people.length === 2) {
+        // diverging: person 0 colour ← neutral → person 1 colour
+        const s = n.count ? n.byPerson[1] / n.count : 0.5;
+        c = toHex(s < 0.5 ? interpolateLab(people[0].color, NEUTRAL)(s * 2) : interpolateLab(NEUTRAL, people[1].color)((s - 0.5) * 2));
+      } else {
+        let best = 0;
+        for (let i = 1; i < n.byPerson.length; i++) if (n.byPerson[i] > n.byPerson[best]) best = i;
+        const dom = n.count ? n.byPerson[best] / n.count : 0;
+        const base = 1 / people.length;
+        c = toHex(interpolateLab(NEUTRAL, people[best].color)(Math.min(1, ((dom - base) / (1 - base)) * 1.6)));
+      }
+      if (!n.color) {
+        n.color = n.c0 = n.c1 = c; // brand new: no tween
+        n.ct = 1;
+      } else if (c !== n.c1) {
+        n.c0 = n.color;
+        n.c1 = c;
+        n.ct = 0;
+      }
+    }
+  }
+
+  private paintNode(n: WNode, ctx: CanvasRenderingContext2D, k: number): void {
+    const x = n.x!, y = n.y!;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || n.dr < 0.3) return;
+    const f = this.focus();
+    const inFocus = !f || f.has(n.id);
+    const isCenter = n.id === (this.selected ?? this.hover?.id);
+    const r = n.dr;
+    ctx.globalAlpha = (inFocus ? 1 : 0.12) * n.vis;
+
+    // glow
+    const big = n.rank < 10 || isCenter;
+    const gr = r * (big ? 5.5 : 3.4);
+    ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(x, y, r * 0.4, x, y, gr);
+    g.addColorStop(0, rgba(n.color, big ? 0.6 : 0.32));
+    g.addColorStop(0.35, rgba(n.color, big ? 0.18 : 0.07));
+    g.addColorStop(1, rgba(n.color, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, gr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+
+    // rings around the biggest words
+    if (n.rank < 3 || isCenter) {
+      ctx.strokeStyle = rgba(n.color, 0.22);
+      ctx.lineWidth = 1 / k;
+      for (const m of [1.9, 2.9]) {
+        ctx.beginPath();
+        ctx.arc(x, y, r * m, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // core
+    ctx.fillStyle = n.color;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    if (n.rank < 8 || isCenter) {
+      ctx.fillStyle = '#fbfaff';
+      ctx.beginPath();
+      ctx.arc(x, y, r * 0.62, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /** Labels go on top of every node: pills for the top words and the focus set, plain text as you zoom in. */
+  private paintLabels(ctx: CanvasRenderingContext2D, k: number): void {
+    const f = this.focus();
+    const center = this.selected ?? this.hover?.id;
+    const a = reduceMotion ? 1 : 1 - Math.exp(-this.dt * 9);
+    const ns = [...this.nodes.values()].filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y)).sort((p, q) => q.rank - p.rank);
+    const pills: WNode[] = [];
+    for (const n of ns) {
+      const inFocus = !f || f.has(n.id);
+      const wantPill = n.id === center || (f ? inFocus && (f.size < 40 || n.rank < 14) : n.rank < 14);
+      n.la += ((wantPill ? 1 : 0) - n.la) * a;
+      if (n.la > 0.02 && n.id !== center) pills.push(n);
+      if (wantPill || !inFocus || n.rank >= 45 * k * k) continue;
+      ctx.globalAlpha = (1 - n.la) * n.vis;
+      ctx.font = `${10.5 / k}px "Geist Variable", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = rgba('#d9d5e8', f ? 0.95 : 0.6);
+      ctx.fillText(n.id, n.x!, n.y! + n.dr + 3 / k);
+    }
+    for (const n of pills) {
+      ctx.globalAlpha = n.la * n.vis;
+      this.pill(ctx, n, k, false);
+    }
+    const c = center ? this.nodes.get(center) : undefined;
+    if (c?.x !== undefined) {
+      ctx.globalAlpha = 1;
+      this.pill(ctx, c, k, true);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private pill(ctx: CanvasRenderingContext2D, n: WNode, k: number, strong: boolean): void {
+    const fs = 10 / k;
+    const word = n.id.toUpperCase();
+    const count = fmt(n.count);
+    ctx.font = `500 ${fs}px "Geist Mono Variable", monospace`;
+    const ww = ctx.measureText(word).width;
+    ctx.font = `${fs}px "Geist Mono Variable", monospace`;
+    const cw = ctx.measureText(count).width;
+    const padX = 7 / k, gap = 6 / k, h = 18 / k;
+    const w = padX * 2 + ww + gap + cw;
+    const x = n.x! + n.dr + 7 / k, y = n.y! - h / 2;
+    ctx.fillStyle = strong ? 'rgba(30,26,44,0.95)' : 'rgba(14,12,22,0.86)';
+    ctx.strokeStyle = strong ? rgba(n.color, 0.9) : 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 1 / k;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, h / 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f3f1f8';
+    ctx.font = `500 ${fs}px "Geist Mono Variable", monospace`;
+    ctx.fillText(word, x + padX, n.y! + 0.5 / k);
+    ctx.fillStyle = '#8f8aa3';
+    ctx.font = `${fs}px "Geist Mono Variable", monospace`;
+    ctx.fillText(count, x + padX + ww + gap, n.y! + 0.5 / k);
+  }
+
+  private tipHtml(n: WNode): string {
+    const ppl = this.prep.people;
+    const rows = n.byPerson
+      .map((c, i) => ({ c, i }))
+      .filter((r) => r.c > 0)
+      .sort((a, b) => b.c - a.c)
+      .slice(0, 5)
+      .map((r) => tipRow(ppl[r.i].color, esc(ppl[r.i].name), fmt(r.c)))
+      .join('');
+    return `<div class="t">${esc(n.id)} · ${fmt(n.count)}×</div>${rows}`;
+  }
+}
+
+/** Static starfield behind the graph. */
+function drawStars(canvas: HTMLCanvasElement): void {
+  const paint = () => {
+    const r = canvas.getBoundingClientRect();
+    canvas.width = r.width * devicePixelRatio;
+    canvas.height = r.height * devicePixelRatio;
+    const ctx = canvas.getContext('2d')!;
+    ctx.scale(devicePixelRatio, devicePixelRatio);
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (let i = 0; i < 340; i++) {
+      const x = rnd() * r.width, y = rnd() * r.height, s = rnd();
+      ctx.fillStyle = `rgba(220,215,255,${0.08 + s * 0.35})`;
+      ctx.beginPath();
+      ctx.arc(x, y, s < 0.92 ? 0.7 : 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+  paint();
+  new ResizeObserver(paint).observe(canvas);
+}
