@@ -10,6 +10,9 @@ import { renderDashboard, type InitialDashboard } from './ui/dashboard';
 import { renderLanding, type Status } from './ui/landing';
 
 const root = document.getElementById('app')!;
+document.getElementById('portrait-warn-dismiss')?.addEventListener('click', () => {
+  document.getElementById('portrait-warn')?.classList.add('dismissed');
+});
 let dispose: (() => void) | null = null;
 const baseName = (n: string) => n.replace(/\\/g, '/').split('/').pop() ?? n;
 const paintYield = () => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0)));

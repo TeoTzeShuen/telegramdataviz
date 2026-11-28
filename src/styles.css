@@ -416,3 +416,16 @@ table.board { width: 100%; border-collapse: collapse; margin-top: 14px; font-var
 
 @media (max-width: 1500px) { .guide { grid-template-columns: 380px; } .guide-steps { padding-top: 0; gap: 2px; } .guide-steps li { padding: 6px 12px; } }
 @media (prefers-reduced-motion: reduce) { .tg *, .tg-cursor { transition-duration: .01s !important; animation-duration: .01s !important; } }
+
+/* ---------- portrait / mobile warning ---------- */
+.portrait-warn { display: none; }
+@media (orientation: portrait) {
+  .portrait-warn:not(.dismissed) {
+    display: grid; place-items: center; position: fixed; inset: 0; z-index: 1000; padding: 16px;
+    background: var(--bg); overflow-y: auto;
+  }
+}
+.pw-card { max-width: 380px; display: flex; flex-direction: column; gap: 14px; }
+.pw-card h2 { margin: 6px 0 0; font-size: 28px; line-height: 1.1; letter-spacing: -0.02em; font-weight: 500; }
+.pw-card p { margin: 0; color: var(--text-2); font-size: 15px; }
+.pw-card .btn-ghost { align-self: flex-start; margin-top: 6px; }
