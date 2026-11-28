@@ -1,7 +1,7 @@
 // Dashboard shell: global state (month range, colour mode, selected word), the hero map and section rendering.
 import { analyze, dayToDate, type Analysis } from '../stats/analyze';
 import { sliceByMonth, type Prepared } from '../stats/prepare';
-import { buildWordGraph, wordDetail, type WordDetail, type WordGraph } from '../stats/wordgraph';
+import { buildInitialWordGraph, buildWordGraph, wordDetail, type WordDetail, type WordGraph } from '../stats/wordgraph';
 import { compact, dateLabel, duration, esc, fmt, monthLabel, pct } from './format';
 import { renderLanguage } from './sections/language';
 import { renderMoments } from './sections/moments';
@@ -21,7 +21,13 @@ export interface Ctx {
 
 const SECTIONS = [['map', 'Map'], ['rhythm', 'Rhythm'], ['people', 'People'], ['language', 'Language'], ['moments', 'Moments']];
 
-export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () => void): () => void {
+export interface InitialDashboard {
+  an: Analysis;
+  graph: WordGraph;
+  clusters: Map<string, number>;
+}
+
+export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () => void, initial?: InitialDashboard): () => void {
   const state = {
     range: [prep.monthStart, prep.monthEnd] as [number, number],
     mode: 'cluster' as ColorMode,
@@ -29,10 +35,11 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
     maxNodes: 220,
     selected: null as string | null,
   };
-  let an = analyze(prep, ...state.range);
+  let an = initial?.an ?? analyze(prep, ...state.range);
   let anRange: [number, number] = state.range;
-  let graph: WordGraph;
-  let clusters: Map<string, number> | null = null;
+  let graph: WordGraph | null = initial?.graph ?? null;
+  let clusters: Map<string, number> | null = initial?.clusters ?? null;
+  let useInitialGraph = !!initial;
 
   const isDm = prep.kind === 'dm' && prep.people.length === 2;
   const title = isDm
@@ -88,12 +95,21 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
   // ---------- word map ----------
   const map = new WordMap($('.graph'), prep, (w) => selectWord(w));
   const rebuildGraph = () => {
-    if (!clusters) {
-      // clusters come from the whole chat (with a wider vocabulary) so they stay put while scrubbing
-      const whole = buildWordGraph(prep, prep.monthStart, prep.monthEnd, { maxNodes: Math.max(400, state.maxNodes * 2), neighbours: 4, person: state.person });
-      clusters = new Map(whole.nodes.map((n) => [n.id, n.community]));
+    if (useInitialGraph && graph) {
+      useInitialGraph = false;
+    } else if (!clusters && state.range[0] === prep.monthStart && state.range[1] === prep.monthEnd) {
+      // One pass for both the wider cluster vocabulary and the initial display graph
+      const res = buildInitialWordGraph(prep, { maxNodes: state.maxNodes, clusterNodes: Math.max(400, state.maxNodes * 2), neighbours: 4, person: state.person });
+      clusters = res.clusters;
+      graph = res.graph;
+    } else {
+      if (!clusters) {
+        // clusters come from the whole chat (with a wider vocabulary) so they stay put while scrubbing
+        const whole = buildWordGraph(prep, prep.monthStart, prep.monthEnd, { maxNodes: Math.max(400, state.maxNodes * 2), neighbours: 4, person: state.person });
+        clusters = new Map(whole.nodes.map((n) => [n.id, n.community]));
+      }
+      graph = buildWordGraph(prep, ...state.range, { maxNodes: state.maxNodes, neighbours: 4, person: state.person, fixed: clusters });
     }
-    graph = buildWordGraph(prep, ...state.range, { maxNodes: state.maxNodes, neighbours: 4, person: state.person, fixed: clusters });
     map.setData(graph);
     $('#vocab').innerHTML = graph.nodes.map((n) => `<option value="${esc(n.id)}">`).join('');
     renderClusters();

@@ -5,13 +5,16 @@ import { PALETTE } from '../stats/prepare';
 import { exportGuide } from './exportguide';
 
 const WANTED = /^(result\.json|messages\d*\.html)$/i;
+// Skip media/asset subfolders inside a dropped Telegram export so thousands of photos/stickers aren't walked.
+const SKIP_DIRS = new Set(['photos', 'video_files', 'voice_messages', 'round_video_messages', 'stickers', 'files', 'css', 'js', 'images', 'lists', 'profile_pictures']);
 
-async function filesFromEntry(entry: FileSystemEntry, path = ''): Promise<ExportFile[]> {
+async function filesFromEntry(entry: FileSystemEntry, path = '', depth = 0): Promise<ExportFile[]> {
   if (entry.isFile) {
     if (!WANTED.test(entry.name)) return [];
     const file = await new Promise<File>((res, rej) => (entry as FileSystemFileEntry).file(res, rej));
     return [{ name: path + entry.name, text: () => file.text() }];
   }
+  if (depth >= 3 || (depth > 0 && SKIP_DIRS.has(entry.name.toLowerCase()))) return [];
   const reader = (entry as FileSystemDirectoryEntry).createReader();
   const all: FileSystemEntry[] = [];
   for (;;) {
@@ -19,7 +22,7 @@ async function filesFromEntry(entry: FileSystemEntry, path = ''): Promise<Export
     if (!batch.length) break;
     all.push(...batch);
   }
-  const nested = await Promise.all(all.map((e) => filesFromEntry(e, `${path}${entry.name}/`)));
+  const nested = await Promise.all(all.map((e) => filesFromEntry(e, `${path}${entry.name}/`, depth + 1)));
   return nested.flat();
 }
 

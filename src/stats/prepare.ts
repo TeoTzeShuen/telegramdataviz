@@ -2,7 +2,7 @@
 // Everything range-dependent (analyze.ts, wordgraph.ts) works off this.
 import type { Chat, Msg } from '../types';
 import { extractEmoji, normalizeEmoji } from './emoji';
-import { countWords, rankableWords } from './words';
+import { tokenizeMessage } from './words';
 
 export const DAY_MS = 86_400_000;
 const CALL_ACTIONS = new Set(['phone_call', 'conference_call', 'group_call']);
@@ -86,13 +86,14 @@ export function prepare(chat: Chat): Prepared {
       uttTokens = new Set();
       utterances.push({ p, month, tokens: [] });
     }
+    const { words, tokens } = tokenizeMessage(m.text, !m.forwarded); // forwarded text is not their own words
     const pm: PMsg = {
       m, p, month,
-      day: dayOf(m.ts),
+      day: Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY_MS),
       hour: d.getHours(),
       wd: (d.getDay() + 6) % 7,
-      words: countWords(m.text),
-      tokens: m.forwarded ? [] : rankableWords(m.text), // forwarded text is not their own words
+      words,
+      tokens,
       emoji,
       utt: utterances.length - 1,
     };

@@ -25,13 +25,21 @@ const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
 /** Text of an element's own text nodes only (skips nested <span class="date details"> etc.). */
 function ownText(el: Element): string {
   let s = '';
-  for (const n of Array.from(el.childNodes)) if (n.nodeType === 3) s += n.nodeValue ?? '';
+  for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) s += n.nodeValue ?? '';
   return squash(s);
 }
 
+/** Collect descendant text without mutating the parsed DOM for <br> elements. */
+function walkText(node: Node): string {
+  if (node.nodeType === 3) return node.nodeValue ?? '';
+  if (node.nodeType === 1 && (node as Element).tagName === 'BR') return ' ';
+  let s = '';
+  for (let ch = node.firstChild; ch; ch = ch.nextSibling) s += walkText(ch);
+  return s;
+}
+
 function textOf(el: Element): string {
-  for (const br of Array.from(el.querySelectorAll('br'))) br.replaceWith(el.ownerDocument.createTextNode(' '));
-  return squash(el.textContent ?? '');
+  return squash(walkText(el));
 }
 
 function parseDuration(s: string): number | undefined {
@@ -77,10 +85,13 @@ function mediaFrom(el: Element, msg: Msg): void {
 
 function reactionsFrom(el: Element): NonNullable<Msg['reactions']> {
   const out: NonNullable<Msg['reactions']> = [];
-  for (const r of Array.from(el.querySelectorAll('.reaction'))) {
+  for (const r of el.querySelectorAll('.reaction')) {
     const emoji = squash(r.querySelector('.emoji')?.textContent ?? '') || 'custom';
-    const names = Array.from(r.querySelectorAll('.userpics .initials'))
-      .map((i) => (i.getAttribute('title') ?? '').trim()).filter(Boolean);
+    const names: string[] = [];
+    for (const i of r.querySelectorAll('.userpics .initials')) {
+      const t = (i.getAttribute('title') ?? '').trim();
+      if (t) names.push(t);
+    }
     const countEl = r.querySelector('.count');
     const count = countEl ? parseInt(countEl.textContent ?? '', 10) || names.length : names.length || 1;
     out.push({ emoji, count, from: names });
@@ -90,16 +101,19 @@ function reactionsFrom(el: Element): NonNullable<Msg['reactions']> {
 
 export async function parseHtmlExport(files: HtmlFile[]): Promise<Chat> {
   const parser = new DOMParser();
+  const texts = await Promise.all(files.map((f) => f.text()));
+  const yieldBrowser = typeof window !== 'undefined' && files.length > 1;
   const msgs: Msg[] = [];
   let name = '';
   let lastSender = '';
   let lastTs = 0;
 
-  for (const file of files) {
-    const doc = parser.parseFromString(await file.text(), 'text/html');
+  for (let fi = 0; fi < texts.length; fi++) {
+    if (yieldBrowser && fi > 0) await new Promise((r) => setTimeout(r, 0));
+    const doc = parser.parseFromString(texts[fi], 'text/html');
     if (!name) name = squash(doc.querySelector('.page_header .content .text.bold')?.textContent ?? '');
 
-    for (const el of Array.from(doc.querySelectorAll('.message'))) {
+    for (const el of doc.querySelectorAll('.message')) {
       const idMatch = /^message(-?\d+)$/.exec(el.id);
       const id = idMatch ? +idMatch[1] : 0;
 
@@ -112,7 +126,8 @@ export async function parseHtmlExport(files: HtmlFile[]): Promise<Chat> {
       }
       if (!el.classList.contains('default')) continue;
 
-      const body = Array.from(el.children).find((c) => c.classList.contains('body'));
+      let body: Element | null = null;
+      for (const c of el.children) if (c.classList.contains('body')) { body = c; break; }
       if (!body) continue;
 
       const msg: Msg = { id, ts: 0, from: '', text: '' };
@@ -120,7 +135,7 @@ export async function parseHtmlExport(files: HtmlFile[]): Promise<Chat> {
       let sender = '';
 
       const scan = (container: Element, forwarded: boolean) => {
-        for (const ch of Array.from(container.children)) {
+        for (const ch of container.children) {
           const cl = ch.classList;
           if (cl.contains('pull_right') && cl.contains('date')) {
             const ts = titleTs(ch.getAttribute('title'));
@@ -137,7 +152,7 @@ export async function parseHtmlExport(files: HtmlFile[]): Promise<Chat> {
           } else if (cl.contains('text')) {
             const t = textOf(ch);
             msg.text = msg.text ? `${msg.text} ${t}` : t;
-            for (const a of Array.from(ch.querySelectorAll('a[href]'))) {
+            for (const a of ch.querySelectorAll('a[href]')) {
               const href = a.getAttribute('href') ?? '';
               if (/^https?:\/\//i.test(href)) links.push(href);
             }

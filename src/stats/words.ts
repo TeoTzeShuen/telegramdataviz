@@ -22,35 +22,61 @@ can't cant wont
 `.split(/\s+/).filter(Boolean));
 
 // Laughter, keyboard-mash and stretched interjections ("hahaha", "ahhhh", "okayyy", "yessss").
-const FILLER_RES: RegExp[] = [
-  /^(?:h+[ae]+){2,}h*$/,       // hahaha, hehehe, haha
-  /^l+o+l+s*$/, /^l+m+a+o+$/, /^a+h+$/, /^o+h+$/, /^u+m+$/, /^h+m+$/, /^e+h+$/,
-  /^o+k+(?:a+y+)?$/, /^y+e+s+$/, /^y+e+a+h*$/, /^n+o+$/, /^w+a+h+$/, /^s+i+a+n*$/,
-  /^(.)\1{2,}$/,              // any letter repeated 3+ times ("aaaa", "zzzz")
-];
+const FILLER_RE = /^(?:(?:h+[ae]+){2,}h*|l+o+l+s*|l+m+a+o+|a+h+|o+h+|u+m+|h+m+|e+h+|o+k+(?:a+y+)?|y+e+s+|y+e+a+h*|n+o+|w+a+h+|s+i+a+n*|(.)\1{2,})$/;
 
 const URL_RE = /^(?:https?:|www\.|[a-z0-9.-]+\.(?:com|net|org|sg|io|co|me|gle|ly)\b)/i;
 const LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
+const HAS_LETTER = /\p{L}/u;
 const EDGE_PUNCT = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+
+const fillerCache = new Map<string, boolean>();
+function isFiller(w: string): boolean {
+  let hit = fillerCache.get(w);
+  if (hit === undefined) {
+    if (fillerCache.size > 20_000) fillerCache.clear();
+    hit = FILLER_RE.test(w);
+    fillerCache.set(w, hit);
+  }
+  return hit;
+}
+
+function isLowerAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 97 || c > 122) return false;
+  }
+  return s.length > 0;
+}
+
+/** Single-pass word count and rankable token extraction (faster than calling countWords + rankableWords). */
+export function tokenizeMessage(text: string, collectTokens = true): { words: number; tokens: string[] } {
+  const tokens: string[] = [];
+  if (!text) return { words: 0, tokens };
+  let words = 0;
+  for (const raw of text.split(/\s+/)) {
+    if (!raw) continue;
+    // Fast path: plain lowercase ASCII words skip URL, case-folding, punctuation and Unicode regexes.
+    if (isLowerAscii(raw)) {
+      words++;
+      if (collectTokens && raw.length >= 3 && !STOPWORDS.has(raw) && !isFiller(raw)) tokens.push(raw);
+      continue;
+    }
+    if (LETTER_OR_NUMBER.test(raw)) words++;
+    if (!collectTokens || raw.startsWith('@') || URL_RE.test(raw)) continue;
+    const w = raw.toLowerCase().replace(/[‘’]/g, "'").replace(EDGE_PUNCT, '');
+    if (w.length < 3 || !HAS_LETTER.test(w) || STOPWORDS.has(w)) continue;
+    if (isFiller(w)) continue;
+    tokens.push(w);
+  }
+  return { words, tokens };
+}
 
 /** Number of whitespace-separated tokens that contain a letter or number. */
 export function countWords(text: string): number {
-  if (!text) return 0;
-  let n = 0;
-  for (const t of text.split(/\s+/)) if (t && LETTER_OR_NUMBER.test(t)) n++;
-  return n;
+  return tokenizeMessage(text, false).words;
 }
 
 /** Meaningful lowercase words from a message (for ranking). */
 export function rankableWords(text: string): string[] {
-  const out: string[] = [];
-  if (!text) return out;
-  for (const raw of text.split(/\s+/)) {
-    if (!raw || raw.startsWith('@') || URL_RE.test(raw)) continue;
-    const w = raw.toLowerCase().replace(/[‘’]/g, "'").replace(EDGE_PUNCT, '');
-    if (w.length < 3 || !/\p{L}/u.test(w) || STOPWORDS.has(w)) continue;
-    if (FILLER_RES.some((re) => re.test(w))) continue;
-    out.push(w);
-  }
-  return out;
+  return tokenizeMessage(text, true).tokens;
 }
