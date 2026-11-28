@@ -2,6 +2,7 @@
 import { forceCenter, forceLink, forceManyBody, forceSimulation, type SimulationNodeDatum } from 'd3';
 import type { ExportFile } from '../parse';
 import { PALETTE } from '../stats/prepare';
+import { exportGuide } from './exportguide';
 
 const WANTED = /^(result\.json|messages\d*\.html)$/i;
 
@@ -42,13 +43,13 @@ export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], 
         <div class="samples-row" id="samples"></div>
         <div class="status" id="status"></div>
         <div class="how">
-          <div><b>01 · EXPORT</b>Telegram Desktop → open a chat → ⋮ → Export chat history. Untick media for speed.</div>
-          <div><b>02 · DROP</b>Drop the folder it creates. JSON is fastest; HTML works too.</div>
+          <div><b>01 · EXPORT</b>Telegram Desktop → chat name → More → Export chat history. Untick Photos, pick JSON.</div>
+          <div><b>02 · DROP</b>Drop the result.json it saves (or the whole folder). HTML exports work too.</div>
           <div><b>03 · EXPLORE</b>Drag the months, click words, compare people. Close the tab and it is gone.</div>
         </div>
         <div class="landing-foot"><i class="dot"></i>Processed locally · no network requests · nothing stored</div>
       </div>
-      <div class="art"><canvas id="art"></canvas></div>
+      <div class="art"><canvas id="art"></canvas><div class="guide-host" id="guide"></div></div>
       <input type="file" id="dir-input" webkitdirectory multiple hidden />
       <input type="file" id="file-input" accept=".json,.html" multiple hidden />
     </div>`;
@@ -87,6 +88,7 @@ export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], 
 
   if (import.meta.env.DEV) devSamples(root.querySelector('#samples')!, go);
   art(root.querySelector<HTMLCanvasElement>('#art')!);
+  exportGuide(root.querySelector<HTMLElement>('#guide')!);
 }
 
 /** Dev server only: buttons for local sampleset* folders (see vite.config.ts). */
