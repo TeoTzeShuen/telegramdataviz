@@ -8,3 +8,5 @@ result.json
 messages*.html
 # playwright-cli page snapshots (can contain chat text)
 .playwright-cli/
+# per-machine session notes, synced by Syncthing, not git
+HANDOFF.md
