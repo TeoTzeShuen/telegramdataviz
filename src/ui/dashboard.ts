@@ -1,7 +1,7 @@
 // Dashboard shell: global state (month range, colour mode, selected word), the hero map and section rendering.
 import { analyze, dayToDate, type Analysis } from '../stats/analyze';
 import { sliceByMonth, type Prepared } from '../stats/prepare';
-import { buildWordGraph, wordDetail, type WordGraph } from '../stats/wordgraph';
+import { buildWordGraph, wordDetail, type WordDetail, type WordGraph } from '../stats/wordgraph';
 import { compact, dateLabel, duration, esc, fmt, monthLabel, pct } from './format';
 import { renderLanguage } from './sections/language';
 import { renderMoments } from './sections/moments';
@@ -30,6 +30,7 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
     selected: null as string | null,
   };
   let an = analyze(prep, ...state.range);
+  let anRange: [number, number] = state.range;
   let graph: WordGraph;
   let clusters: Map<string, number> | null = null;
 
@@ -96,7 +97,8 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
     map.setData(graph);
     $('#vocab').innerHTML = graph.nodes.map((n) => `<option value="${esc(n.id)}">`).join('');
     renderClusters();
-    $('#hero-sub').innerHTML = `${fmt(graph.nodes.length)} words and ${fmt(graph.links.length)} links from ${fmt(an.totals.messages)} messages, grouped into ${graph.communities} clusters. Words are linked when they're said in the same breath. Drag the months to watch it move.`;
+    const [lo, hi] = sliceByMonth(prep.msgs, ...state.range);
+    $('#hero-sub').innerHTML = `${fmt(graph.nodes.length)} words and ${fmt(graph.links.length)} links from ${fmt(hi - lo)} messages, grouped into ${graph.communities} clusters. Words are linked when they're said in the same breath. Drag the months to watch it move.`;
   };
 
   const renderClusters = () => {
@@ -155,9 +157,10 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
     if (!state.selected) {
       side.innerHTML = readCard(prep, an, map, state.range);
     } else {
-      side.innerHTML = wordCard(prep, state.selected, state.range, map);
+      const d = wordDetail(prep, state.selected, ...state.range);
+      side.innerHTML = wordCard(prep, d, state.range, map);
       const spark = side.querySelector<HTMLElement>('.spark');
-      if (spark) sparkBars(spark, prep, wordDetail(prep, state.selected, ...state.range).monthly, state.range);
+      if (spark) sparkBars(spark, prep, d.monthly, state.range);
     }
     side.querySelectorAll<HTMLElement>('[data-word]').forEach((c) => c.addEventListener('click', () => selectWord(c.dataset.word!)));
     side.querySelector('.close-x')?.addEventListener('click', () => selectWord(null));
@@ -165,14 +168,23 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
 
   // ---------- range ----------
   let pending = 0;
+  let pendingFull = false;
   const applyRange = (r: [number, number], full: boolean) => {
     state.range = r;
-    an = analyze(prep, ...r);
+    pendingFull = pendingFull || full;
     cancelAnimationFrame(pending);
     pending = requestAnimationFrame(() => {
+      const doFull = pendingFull;
+      pendingFull = false;
       rebuildGraph();
-      renderSide();
-      if (full) renderSections();
+      if (doFull) {
+        if (anRange[0] !== state.range[0] || anRange[1] !== state.range[1]) {
+          an = analyze(prep, ...state.range);
+          anRange = state.range;
+        }
+        renderSide();
+        renderSections();
+      }
     });
     $('#range-pill').innerHTML = `${monthLabel(r[0])} — ${monthLabel(r[1])}`;
   };
@@ -255,8 +267,8 @@ function readCard(prep: Prepared, an: Analysis, map: WordMap, range: [number, nu
     <div class="hint">${facts.slice(3).join(' ') || 'Click any word on the map to trace it through the chat.'}</div>`;
 }
 
-function wordCard(prep: Prepared, word: string, range: [number, number], map: WordMap): string {
-  const d = wordDetail(prep, word, ...range);
+function wordCard(prep: Prepared, d: WordDetail, range: [number, number], map: WordMap): string {
+  const word = d.word;
   const total = d.byPerson.reduce((s, x) => s + x, 0);
   const ppl = prep.people;
   if (!d.firstUse) {

@@ -37,8 +37,9 @@ export function buildWordGraph(prep: Prepared, a: number, b: number, opt: GraphO
   const vIdx = new Map(vocab.map(([w], i) => [w, i]));
   const V = vocab.length;
 
-  // pair counts (upper triangle key i*V+j)
-  const pairs = new Map<number, number>();
+  // pair counts in a flat upper-triangle Int32Array; `touched` preserves insertion order and skips zeros
+  const pairs = new Int32Array(V * V);
+  const touched: number[] = [];
   for (const u of utts) {
     const ids: number[] = [];
     for (const t of u.tokens) {
@@ -47,9 +48,12 @@ export function buildWordGraph(prep: Prepared, a: number, b: number, opt: GraphO
     }
     if (ids.length < 2 || ids.length > 60) continue; // very long rants link everything to everything
     ids.sort((x, y) => x - y);
-    for (let x = 0; x < ids.length; x++) for (let y = x + 1; y < ids.length; y++) {
-      const k = ids[x] * V + ids[y];
-      pairs.set(k, (pairs.get(k) ?? 0) + 1);
+    for (let x = 0; x < ids.length; x++) {
+      const row = ids[x] * V;
+      for (let y = x + 1; y < ids.length; y++) {
+        const k = row + ids[y];
+        if (pairs[k]++ === 0) touched.push(k);
+      }
     }
   }
 
@@ -57,7 +61,9 @@ export function buildWordGraph(prep: Prepared, a: number, b: number, opt: GraphO
   const N = utts.length || 1;
   const scored: WordLink[] = [];
   const perNode: number[][] = Array.from({ length: V }, () => []);
-  for (const [k, c] of pairs) {
+  for (let t = 0; t < touched.length; t++) {
+    const k = touched[t];
+    const c = pairs[k];
     if (c < 2) continue;
     const i = Math.floor(k / V), j = k % V;
     const pxy = c / N, px = vocab[i][1] / N, py = vocab[j][1] / N;
