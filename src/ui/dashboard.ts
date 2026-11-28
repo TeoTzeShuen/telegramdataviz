@@ -21,7 +21,7 @@ export interface Ctx {
 
 const SECTIONS = [['map', 'Map'], ['rhythm', 'Rhythm'], ['people', 'People'], ['language', 'Language'], ['moments', 'Moments']];
 
-export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () => void): void {
+export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () => void): () => void {
   const state = {
     range: [prep.monthStart, prep.monthEnd] as [number, number],
     mode: 'cluster' as ColorMode,
@@ -199,6 +199,14 @@ export function renderDashboard(root: HTMLElement, prep: Prepared, onReset: () =
   SECTIONS.forEach(([id]) => io.observe($(`#${id}`)));
 
   applyRange(state.range, true);
+  return () => {
+    cancelAnimationFrame(pending);
+    scrubber.destroy();
+    map.destroy();
+    io.disconnect();
+    // Detach D3 section trees so an external ref to any single node cannot pin the whole dashboard closure
+    for (const id of ['#rhythm', '#people', '#language', '#moments', '#side', '#clusters']) $(id).innerHTML = '';
+  };
 }
 
 // ---------- cards ----------

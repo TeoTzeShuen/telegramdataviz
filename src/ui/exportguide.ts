@@ -31,7 +31,7 @@ const STEPS = [
   'Drop the <b>result.json</b> it saves onto this page.',
 ];
 
-export function exportGuide(host: HTMLElement): void {
+export function exportGuide(host: HTMLElement): () => void {
   host.innerHTML = `
     <div class="guide">
       <div class="guide-head"><span class="eyebrow">How to export</span><h3>Four clicks in <em>Telegram Desktop</em></h3></div>
@@ -96,19 +96,58 @@ export function exportGuide(host: HTMLElement): void {
       </div>
       <ol class="guide-steps">${STEPS.map((s, i) => `<li data-s="${i}"><b>${i < 4 ? `0${i + 1}` : '→'}</b><span>${s}</span></li>`).join('')}</ol>
     </div>`;
-  void play(host.querySelector<HTMLElement>('.guide')!);
+  return play(host.querySelector<HTMLElement>('.guide')!);
 }
 
 class Stopped extends Error {}
 
-async function play(root: HTMLElement): Promise<void> {
+function play(root: HTMLElement): () => void {
   const tg = root.querySelector<HTMLElement>('.tg')!;
   const cursor = tg.querySelector<HTMLElement>('.tg-cursor')!;
   const $ = (sel: string) => tg.querySelector<HTMLElement>(sel)!;
   const t = (name: string) => $(`[data-t="${name}"]`);
   const fast = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const wait = (ms: number) => new Promise<void>((res, rej) => setTimeout(() => (root.isConnected ? res() : rej(new Stopped())), ms));
+  let stopped = false;
+  let timer = 0;
+  let remaining = 0;
+  let deadline = 0;
+  let curRes: (() => void) | null = null;
+  let curRej: ((e: unknown) => void) | null = null;
+  const ripTimers = new Set<number>();
+
+  const fire = () => {
+    timer = 0;
+    const res = curRes, rej = curRej;
+    curRes = curRej = null;
+    if (stopped || !root.isConnected) rej?.(new Stopped());
+    else res?.();
+  };
+  const onVis = () => {
+    if (!curRes) return;
+    if (document.hidden) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+        remaining = Math.max(0, deadline - performance.now());
+      }
+    } else if (!timer) {
+      deadline = performance.now() + remaining;
+      timer = window.setTimeout(fire, remaining);
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
+
+  const wait = (ms: number) => new Promise<void>((res, rej) => {
+    if (stopped || !root.isConnected) return rej(new Stopped());
+    curRes = res;
+    curRej = rej;
+    remaining = ms;
+    if (!document.hidden) {
+      deadline = performance.now() + ms;
+      timer = window.setTimeout(fire, ms);
+    }
+  });
   const step = (i: number) => root.querySelectorAll<HTMLElement>('.guide-steps li').forEach((li) => li.classList.toggle('on', +li.dataset.s! === i));
 
   // Cursor coordinates are in the window's own (unscaled) pixels.
@@ -127,69 +166,84 @@ async function play(root: HTMLElement): Promise<void> {
     await wait(160);
     cursor.classList.remove('down');
     el.classList.remove('hl');
-    setTimeout(() => rip.remove(), 600);
+    const rt = window.setTimeout(() => { ripTimers.delete(rt); rip.remove(); }, 600);
+    ripTimers.add(rt);
   };
   const show = (sel: string, on = true) => $(sel).classList.toggle('on', on);
 
-  try {
-    for (;;) {
-      // reset to the chat view behind a fade, so the screens don't cross-fade over each other
-      const body = $('.tg-body');
-      body.classList.add('out');
-      await wait(400);
-      body.classList.add('instant');
-      for (const s of ['.tg-info', '.tg-menu', '.tg-modal', '.tg-fmt-menu', '.tg-done']) show(s, false);
-      show('.tg-chat');
-      t('photos').querySelector('.cb')!.classList.add('on');
-      $('#tg-fmt').textContent = 'HTML';
-      tg.querySelectorAll('[data-f]').forEach((f) => f.classList.toggle('cur', (f as HTMLElement).dataset.f === 'HTML'));
-      cursor.style.transform = 'translate(300px, 470px)';
-      void body.offsetWidth; // apply the reset before turning transitions back on
-      body.classList.remove('instant', 'out');
-      step(0);
-      await wait(1200);
+  void (async () => {
+    try {
+      for (;;) {
+        // reset to the chat view behind a fade, so the screens don't cross-fade over each other
+        const body = $('.tg-body');
+        body.classList.add('out');
+        await wait(400);
+        body.classList.add('instant');
+        for (const s of ['.tg-info', '.tg-menu', '.tg-modal', '.tg-fmt-menu', '.tg-done']) show(s, false);
+        show('.tg-chat');
+        t('photos').querySelector('.cb')!.classList.add('on');
+        $('#tg-fmt').textContent = 'HTML';
+        tg.querySelectorAll('[data-f]').forEach((f) => f.classList.toggle('cur', (f as HTMLElement).dataset.f === 'HTML'));
+        cursor.style.transform = 'translate(300px, 470px)';
+        void body.offsetWidth; // apply the reset before turning transitions back on
+        body.classList.remove('instant', 'out');
+        step(0);
+        await wait(1200);
 
-      await moveTo(t('header'), 0.45);
-      await click(t('header'));
-      show('.tg-info'); show('.tg-chat', false);
-      step(1);
-      await wait(700);
+        await moveTo(t('header'), 0.45);
+        await click(t('header'));
+        show('.tg-info'); show('.tg-chat', false);
+        step(1);
+        await wait(700);
 
-      await moveTo(t('more'));
-      await click(t('more'));
-      show('.tg-menu');
-      step(2);
-      await wait(600);
+        await moveTo(t('more'));
+        await click(t('more'));
+        show('.tg-menu');
+        step(2);
+        await wait(600);
 
-      await moveTo(t('export'), 0.4);
-      await click(t('export'));
-      show('.tg-menu', false); show('.tg-modal');
-      step(3);
-      await wait(900);
+        await moveTo(t('export'), 0.4);
+        await click(t('export'));
+        show('.tg-menu', false); show('.tg-modal');
+        step(3);
+        await wait(900);
 
-      await moveTo(t('photos').querySelector<HTMLElement>('.cb')!);
-      await click(t('photos'));
-      t('photos').querySelector('.cb')!.classList.remove('on');
-      await wait(500);
-      await moveTo(t('format'));
-      await click(t('format'));
-      show('.tg-fmt-menu');
-      await wait(500);
-      await moveTo(t('json'), 0.4);
-      await click(t('json'));
-      $('#tg-fmt').textContent = 'JSON';
-      tg.querySelectorAll('[data-f]').forEach((f) => f.classList.toggle('cur', (f as HTMLElement).dataset.f === 'JSON'));
-      await wait(350);
-      show('.tg-fmt-menu', false);
-      await wait(500);
-      await moveTo(t('go'));
-      await click(t('go'));
-      show('.tg-modal', false); show('.tg-done');
-      step(4);
-      cursor.style.transform = 'translate(330px, 520px)';
-      await wait(4200);
+        await moveTo(t('photos').querySelector<HTMLElement>('.cb')!);
+        await click(t('photos'));
+        t('photos').querySelector('.cb')!.classList.remove('on');
+        await wait(500);
+        await moveTo(t('format'));
+        await click(t('format'));
+        show('.tg-fmt-menu');
+        await wait(500);
+        await moveTo(t('json'), 0.4);
+        await click(t('json'));
+        $('#tg-fmt').textContent = 'JSON';
+        tg.querySelectorAll('[data-f]').forEach((f) => f.classList.toggle('cur', (f as HTMLElement).dataset.f === 'JSON'));
+        await wait(350);
+        show('.tg-fmt-menu', false);
+        await wait(500);
+        await moveTo(t('go'));
+        await click(t('go'));
+        show('.tg-modal', false); show('.tg-done');
+        step(4);
+        cursor.style.transform = 'translate(330px, 520px)';
+        await wait(4200);
+      }
+    } catch (e) {
+      if (!(e instanceof Stopped)) throw e;
     }
-  } catch (e) {
-    if (!(e instanceof Stopped)) throw e;
-  }
+  })();
+
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    timer = 0;
+    for (const rt of ripTimers) clearTimeout(rt);
+    ripTimers.clear();
+    document.removeEventListener('visibilitychange', onVis);
+    const rej = curRej;
+    curRes = curRej = null;
+    rej?.(new Stopped());
+  };
 }

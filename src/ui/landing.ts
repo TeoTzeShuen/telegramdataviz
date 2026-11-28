@@ -25,7 +25,7 @@ async function filesFromEntry(entry: FileSystemEntry, path = ''): Promise<Export
 
 export type Status = (s: string, err?: boolean) => void;
 
-export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], status: Status) => void): void {
+export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], status: Status) => void): () => void {
   root.innerHTML = `
     <div class="landing">
       <div class="copy">
@@ -87,8 +87,12 @@ export function renderLanding(root: HTMLElement, onFiles: (files: ExportFile[], 
   });
 
   if (import.meta.env.DEV) devSamples(root.querySelector('#samples')!, go);
-  art(root.querySelector<HTMLCanvasElement>('#art')!);
-  exportGuide(root.querySelector<HTMLElement>('#guide')!);
+  const stopArt = art(root.querySelector<HTMLCanvasElement>('#art')!);
+  const stopGuide = exportGuide(root.querySelector<HTMLElement>('#guide')!);
+  return () => {
+    stopArt();
+    stopGuide();
+  };
 }
 
 /** Dev server only: buttons for local sampleset* folders (see vite.config.ts). */
@@ -105,47 +109,111 @@ async function devSamples(el: HTMLElement, go: (f: ExportFile[]) => void): Promi
 }
 
 /** Decorative drifting constellation. */
-function art(canvas: HTMLCanvasElement): void {
-  type N = SimulationNodeDatum & { r: number; c: string };
-  const nodes: N[] = Array.from({ length: 110 }, (_, i) => ({ r: i < 6 ? 7 - i * 0.6 : 1.2 + Math.random() * 2.4, c: PALETTE[i % 5] }));
+function art(canvas: HTMLCanvasElement): () => void {
+  type N = SimulationNodeDatum & { r: number; c: string; ci: number; x0: number; y0: number; ph: number };
+  const nodes: N[] = Array.from({ length: 110 }, (_, i) => ({
+    r: i < 6 ? 7 - i * 0.6 : 1.2 + Math.random() * 2.4,
+    c: PALETTE[i % 5],
+    ci: i % 5,
+    x0: 0,
+    y0: 0,
+    ph: Math.random() * Math.PI * 2,
+  }));
   const links = nodes.slice(1).map((_, i) => ({ source: i + 1, target: Math.floor(Math.pow(Math.random(), 2.2) * Math.min(i + 1, 14)) }));
-  const ctx = canvas.getContext('2d')!;
-  let w = 0, h = 0;
-  const resize = () => {
-    const r = canvas.getBoundingClientRect();
-    w = r.width; h = r.height;
-    canvas.width = w * devicePixelRatio; canvas.height = h * devicePixelRatio;
-    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-  };
-  resize();
-  new ResizeObserver(resize).observe(canvas);
+  // Pre-render one glow sprite per palette colour so we never allocate gradients per frame
+  const sprites = PALETTE.slice(0, 5).map((col) => {
+    const s = 64, R = s / 2;
+    const c = document.createElement('canvas');
+    c.width = c.height = s;
+    const gctx = c.getContext('2d')!;
+    const g = gctx.createRadialGradient(R, R, 0, R, R, R);
+    g.addColorStop(0, col + '88');
+    g.addColorStop(1, col + '00');
+    gctx.fillStyle = g;
+    gctx.fillRect(0, 0, s, s);
+    return c;
+  });
+
+  // Settle the force layout once up front, then gently drift in rAF
   const sim = forceSimulation(nodes)
     .force('link', forceLink(links).distance(46).strength(0.6))
     .force('charge', forceManyBody().strength(-55))
     .force('center', forceCenter(0, 0))
-    .alphaDecay(0)
-    .velocityDecay(0.6);
-  let t = 0;
-  sim.on('tick', () => {
-    if (!canvas.isConnected) return void sim.stop();
-    t += 0.004;
-    for (const n of nodes) { n.vx! += (Math.random() - 0.5) * 0.08; n.vy! += (Math.random() - 0.5) * 0.08; }
+    .stop();
+  sim.tick(120);
+  for (const n of nodes) { n.x0 = n.x!; n.y0 = n.y!; }
+  const resolved = links as unknown as { source: N; target: N }[];
+
+  const ctx = canvas.getContext('2d')!;
+  let w = 0, h = 0;
+  let t = 0, raf = 0, last = 0, stopped = false;
+
+  const paint = () => {
+    for (const n of nodes) {
+      n.x = n.x0 + Math.sin(t * 1.4 + n.ph) * 3.5;
+      n.y = n.y0 + Math.cos(t * 1.1 + n.ph) * 3.5;
+    }
     ctx.clearRect(0, 0, w, h);
     ctx.save();
     ctx.translate(w / 2, h / 2);
     ctx.rotate(Math.sin(t) * 0.05);
     ctx.lineWidth = 0.6;
     ctx.strokeStyle = 'rgba(160,150,255,0.18)';
-    for (const l of links as unknown as { source: N; target: N }[]) {
-      ctx.beginPath(); ctx.moveTo(l.source.x!, l.source.y!); ctx.lineTo(l.target.x!, l.target.y!); ctx.stroke();
+    ctx.beginPath();
+    for (const l of resolved) {
+      ctx.moveTo(l.source.x!, l.source.y!);
+      ctx.lineTo(l.target.x!, l.target.y!);
     }
+    ctx.stroke();
     ctx.globalCompositeOperation = 'lighter';
     for (const n of nodes) {
-      const g = ctx.createRadialGradient(n.x!, n.y!, 0, n.x!, n.y!, n.r * 5);
-      g.addColorStop(0, n.c + '88'); g.addColorStop(1, n.c + '00');
-      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(n.x!, n.y!, n.r * 5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = n.r > 4 ? '#fff' : n.c; ctx.beginPath(); ctx.arc(n.x!, n.y!, n.r, 0, Math.PI * 2); ctx.fill();
+      const gr = n.r * 5;
+      ctx.drawImage(sprites[n.ci], n.x! - gr, n.y! - gr, gr * 2, gr * 2);
+      ctx.fillStyle = n.r > 4 ? '#fff' : n.c;
+      ctx.beginPath();
+      ctx.arc(n.x!, n.y!, n.r, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
-  });
+  };
+
+  const resize = () => {
+    const r = canvas.getBoundingClientRect();
+    w = r.width; h = r.height;
+    canvas.width = w * devicePixelRatio; canvas.height = h * devicePixelRatio;
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    paint();
+  };
+  resize();
+  const ro = new ResizeObserver(resize);
+  ro.observe(canvas);
+
+  const loop = (now: number) => {
+    raf = 0;
+    if (stopped || document.hidden || !canvas.isConnected) return;
+    if (now - last >= 33) { // ~30 fps is plenty for a slow background drift
+      t += ((now - (last || now)) / 1000) * 0.25;
+      last = now;
+      paint();
+    }
+    raf = requestAnimationFrame(loop);
+  };
+  const onVis = () => {
+    if (document.hidden) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    } else if (!stopped && !raf) {
+      last = 0;
+      raf = requestAnimationFrame(loop);
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
+  if (!document.hidden) raf = requestAnimationFrame(loop);
+
+  return () => {
+    stopped = true;
+    cancelAnimationFrame(raf);
+    ro.disconnect();
+    document.removeEventListener('visibilitychange', onVis);
+  };
 }

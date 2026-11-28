@@ -57,6 +57,11 @@ export class Scrubber {
     this.update();
   }
 
+  destroy(): void {
+    clearInterval(this.timer);
+    this.timer = 0;
+  }
+
   private pos(m: number) {
     return ((m - this.m0) / (this.m1 - this.m0)) * 100;
   }

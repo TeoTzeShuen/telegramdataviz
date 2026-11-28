@@ -104,6 +104,7 @@ const toHex = (c: string) => {
 };
 const ease = (t: number) => 1 - Math.pow(1 - t, 3);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const allowZoom = (e: MouseEvent) => e.type !== 'wheel' && e.type !== 'dblclick';
 
 export class WordMap {
   private fg: ForceGraph<WNode, WLink>;
@@ -126,12 +127,18 @@ export class WordMap {
   private targetK: number | null = null;
   private zoomAt = { x: 0, y: 0 };
   private zoomRaf = 0;
+  // redraw scheduling: see wake() and run()
+  private awake = false;
+  private moving = false;
+  private fadeUntil = 0;
+  private onScreen = true;
+  private paused = false;
+  private observers: (ResizeObserver | IntersectionObserver)[] = [];
 
   constructor(private el: HTMLElement, private prep: Prepared, private onSelect: (word: string | null) => void) {
-    drawStars(el.parentElement!.querySelector<HTMLCanvasElement>('canvas.stars')!);
+    this.observers.push(drawStars(el.parentElement!.querySelector<HTMLCanvasElement>('canvas.stars')!));
     this.fg = new ForceGraph<WNode, WLink>(el)
       .backgroundColor('rgba(0,0,0,0)')
-      .autoPauseRedraw(false)
       .nodeId('id')
       .nodeVal((n) => n.r * n.r)
       .nodeRelSize(1)
@@ -155,9 +162,10 @@ export class WordMap {
       .d3AlphaDecay(0.018)
       .d3VelocityDecay(0.45)
       // d3-zoom keeps drag-to-pan; wheel and double-click zoom are handled by us
-      .enableZoomInteraction((e: MouseEvent) => e.type !== 'wheel' && e.type !== 'dblclick')
+      .enableZoomInteraction(allowZoom)
       .onNodeHover((n) => {
         this.hover = n ?? null;
+        this.wake();
         el.style.cursor = n ? 'pointer' : 'grab';
         if (!n) hideTip();
       })
@@ -191,9 +199,88 @@ export class WordMap {
     this.fg.d3Force('x', forceX<WNode>((n) => this.anchor(n.community)[0]).strength(0.07));
     this.fg.d3Force('y', forceY<WNode>((n) => this.anchor(n.community)[1]).strength(0.07));
 
-    new ResizeObserver(() => this.fg.width(el.clientWidth).height(el.clientHeight)).observe(el);
+    const ro = new ResizeObserver(() => this.fg.width(el.clientWidth).height(el.clientHeight));
+    ro.observe(el);
+    const io = new IntersectionObserver(([e]) => {
+      this.onScreen = e.isIntersecting;
+      this.run();
+    });
+    io.observe(el);
+    this.observers.push(ro, io);
+    document.addEventListener('visibilitychange', this.run);
     if (import.meta.env.DEV) (window as unknown as { __wordmap: unknown }).__wordmap = this; // for browser checks
   }
+
+  /** Stop everything: render loop, zoom animation, observers and caches (before the dashboard is replaced). */
+  destroy(): void {
+    cancelAnimationFrame(this.zoomRaf);
+    for (const o of this.observers) o.disconnect();
+    document.removeEventListener('visibilitychange', this.run);
+    // Clear callbacks and forces before _destructor so force-graph's throttled shadow-canvas timer
+    // cannot keep this WordMap (and the dashboard closure / Prepared chat) alive after teardown.
+    const noop = () => {};
+    this.fg
+      .cooldownTicks(0)
+      .enablePointerInteraction(false)
+      .enableZoomInteraction(false)
+      .nodeVal(1)
+      .nodeCanvasObject(noop)
+      .nodePointerAreaPaint(noop)
+      .onRenderFramePre(noop)
+      .onRenderFramePost(noop)
+      .linkColor('')
+      .linkWidth(0)
+      .linkDirectionalParticles(0)
+      .linkDirectionalParticleColor('')
+      .onNodeHover(noop)
+      .onNodeClick(noop)
+      .onBackgroundClick(noop)
+      .onEngineTick(noop)
+      .onEngineStop(noop)
+      .d3Force('charge', null)
+      .d3Force('link', null)
+      .d3Force('collide', null)
+      .d3Force('x', null)
+      .d3Force('y', null)
+      ._destructor();
+    this.el.innerHTML = '';
+    this.onSelect = noop;
+    this.prep = null!;
+    this.nodes.clear();
+    this.links = [];
+    this.byRank = [];
+    this.adj.clear();
+    this.clusterOf.clear();
+    this.linkBorn.clear();
+    this.ghosts = [];
+    glowCache.clear();
+    pillCache.clear();
+    rgbaCache.clear();
+    hideTip();
+    if (import.meta.env.DEV) delete (window as unknown as { __wordmap?: unknown }).__wordmap;
+  }
+
+  /**
+   * Repaint every frame until all tweens have settled (checked at the end of paintLabels). At rest
+   * force-graph only repaints by itself: while the simulation runs, on zoom/pan, and while particles fly.
+   */
+  private wake(): void {
+    if (this.awake) return;
+    this.awake = true;
+    this.lastFrame = performance.now() - 16; // the first frame after a rest steps like any other
+    this.fg.autoPauseRedraw(false);
+  }
+
+  /** No render loop at all while the map is scrolled out of view or the tab is hidden. */
+  private run = () => {
+    const on = this.onScreen && !document.hidden;
+    if (on === !this.paused) return;
+    this.paused = !on;
+    if (on) {
+      this.lastFrame = performance.now() - 16;
+      this.fg.resumeAnimation();
+    } else this.fg.pauseAnimation();
+  };
 
   /** Anchor for a stable cluster id: sunflower spiral, low ids (the biggest clusters at first) near the middle. */
   private anchor(c: number): [number, number] {
@@ -279,21 +366,28 @@ export class WordMap {
       return { ...l, norm: l.weight / maxW, born: b };
     });
     this.linkBorn = born;
+    if (this.links.some((l) => l.born === now)) this.fadeUntil = now + 900;
 
     this.recolor();
     if (this.selected && !this.nodes.has(this.selected)) this.selected = null;
     this.fg.graphData({ nodes: [...this.nodes.values()], links: this.links });
+    this.wake();
   }
 
   setMode(mode: ColorMode): void {
     this.mode = mode;
     this.recolor();
+    this.wake();
   }
 
   select(word: string | null): void {
     this.selected = word;
+    this.wake();
     const n = word ? this.nodes.get(word) : null;
     if (n?.x !== undefined) {
+      // picked from a section below: the camera tween should run while the page scrolls back up
+      this.fg.resumeAnimation();
+      this.paused = false;
       const k = Math.max(this.fg.zoom(), 1.6);
       // keep the node clear of the side card on the right
       this.fg.centerAt(n.x + 180 / k, n.y, 900);
@@ -303,6 +397,7 @@ export class WordMap {
 
   highlightCommunity(c: number | null): void {
     this.community = c;
+    this.wake();
   }
 
   has(word: string): boolean {
@@ -418,16 +513,23 @@ export class WordMap {
     const p0 = this.fg.screen2GraphCoords(0, 0), p1 = this.fg.screen2GraphCoords(this.el.clientWidth, this.el.clientHeight);
     this.view = { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y };
 
+    this.moving = now < this.fadeUntil;
     const a = reduceMotion ? 1 : 1 - Math.exp(-this.dt * 7); // exponential approach, frame-rate independent
     for (const n of this.nodes.values()) {
       n.dr += (n.r - n.dr) * a;
+      if (Math.abs(n.r - n.dr) < 0.05) n.dr = n.r;
+      else this.moving = true;
       n.vis += (1 - n.vis) * a;
+      if (1 - n.vis < 0.005) n.vis = 1;
+      else this.moving = true;
       if (n.ct < 1) {
         n.ct = Math.min(1, n.ct + (reduceMotion ? 1 : this.dt * 2.2));
         n.color = toHex(interpolateLab(n.c0, n.c1)(ease(n.ct)));
+        if (n.ct < 1) this.moving = true;
       }
     }
     this.ghosts = this.ghosts.filter((g) => (g.vis -= this.dt * 2.5) > 0.02);
+    if (this.ghosts.length) this.moving = true;
     for (const g of this.ghosts) {
       ctx.globalAlpha = g.vis * 0.8;
       ctx.fillStyle = g.color;
@@ -549,7 +651,10 @@ export class WordMap {
       if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
       const inFocus = !f || f.has(n.id);
       const wantPill = n.id === center || (f ? inFocus && (f.size < 40 || n.rank < 14) : n.rank < 14);
-      n.la += ((wantPill ? 1 : 0) - n.la) * a;
+      const targetLa = wantPill ? 1 : 0;
+      n.la += (targetLa - n.la) * a;
+      if (Math.abs(targetLa - n.la) < 0.01) n.la = targetLa;
+      else this.moving = true;
       if (!this.visible(n.x!, n.y!, 160 / k)) continue;
       if (n.la > 0.02 && n.id !== center) pills.push(n);
       if (wantPill || !inFocus || n.rank >= 45 * k * k) continue;
@@ -560,6 +665,10 @@ export class WordMap {
     const c = center ? this.nodes.get(center) : undefined;
     if (c?.x !== undefined) this.pills(ctx, [c], k, true);
     ctx.globalAlpha = 1;
+    if (this.awake && !this.moving) {
+      this.awake = false;
+      this.fg.autoPauseRedraw(true);
+    }
   }
 
   /** Draw pill labels in three batched passes (backgrounds, words, counts) to keep font switches down. */
@@ -610,7 +719,7 @@ export class WordMap {
 }
 
 /** Static starfield behind the graph. */
-function drawStars(canvas: HTMLCanvasElement): void {
+function drawStars(canvas: HTMLCanvasElement): ResizeObserver {
   const paint = () => {
     const r = canvas.getBoundingClientRect();
     canvas.width = r.width * devicePixelRatio;
@@ -628,5 +737,7 @@ function drawStars(canvas: HTMLCanvasElement): void {
     }
   };
   paint();
-  new ResizeObserver(paint).observe(canvas);
+  const ro = new ResizeObserver(paint);
+  ro.observe(canvas);
+  return ro;
 }
