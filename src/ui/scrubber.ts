@@ -1,15 +1,15 @@
-// Month range scrubber with two handles, a draggable selection and a play button that slides the window.
+// Month range scrubber with two handles and a draggable selection.
 import { monthLabel, monthShort } from './format';
 
 export class Scrubber {
   private range: [number, number];
-  private timer = 0;
+  private ro: ResizeObserver | null = null;
+  private tickW = -1;
   private sel: HTMLDivElement;
   private hA: HTMLDivElement;
   private hB: HTMLDivElement;
   private track: HTMLDivElement;
   private ticks: HTMLDivElement;
-  private play: HTMLButtonElement;
 
   constructor(
     el: HTMLElement,
@@ -22,19 +22,13 @@ export class Scrubber {
   ) {
     this.range = [m0, m1];
     el.innerHTML = `
-      <div class="row">
-        <button class="play" title="Play through time">▶</button>
-        <div class="grow">
-          <div class="track"><div class="rail"></div><div class="sel"></div><div class="handle a"></div><div class="handle b"></div></div>
-          <div class="ticks"></div>
-        </div>
-      </div>`;
+      <div class="track"><div class="rail"></div><div class="sel"></div><div class="handle a"></div><div class="handle b"></div></div>
+      <div class="ticks"></div>`;
     this.track = el.querySelector('.track')!;
     this.sel = el.querySelector('.sel')!;
     this.hA = el.querySelector('.handle.a')!;
     this.hB = el.querySelector('.handle.b')!;
     this.ticks = el.querySelector('.ticks')!;
-    this.play = el.querySelector('.play')!;
     if (m1 === m0) {
       el.style.display = 'none';
       return;
@@ -47,7 +41,9 @@ export class Scrubber {
       const a = Math.max(this.m0, Math.min(this.m1 - w, m - grabOffset));
       return [a, a + w];
     }, (m) => (grabOffset = m - this.range[0]));
-    this.play.addEventListener('click', () => this.toggle());
+    // tick density depends on the bar's width, so re-render labels when it changes
+    this.ro = new ResizeObserver(() => this.renderTicks());
+    this.ro.observe(this.track);
     this.renderTicks();
     this.update();
   }
@@ -58,8 +54,8 @@ export class Scrubber {
   }
 
   destroy(): void {
-    clearInterval(this.timer);
-    this.timer = 0;
+    this.ro?.disconnect();
+    this.ro = null;
   }
 
   private pos(m: number) {
@@ -75,7 +71,6 @@ export class Scrubber {
   private drag(el: HTMLElement, next: (m: number) => [number, number], start?: (m: number) => void): void {
     el.addEventListener('pointerdown', (e) => {
       e.preventDefault();
-      this.stop();
       el.setPointerCapture(e.pointerId);
       start?.(this.monthAt(e.clientX));
       const move = (ev: PointerEvent) => {
@@ -96,42 +91,24 @@ export class Scrubber {
     });
   }
 
-  private toggle(): void {
-    if (this.timer) return this.stop();
-    let w = this.range[1] - this.range[0];
-    if (w >= this.m1 - this.m0) w = Math.max(0, Math.min(2, this.m1 - this.m0 - 1)); // full range: play a 3-month window
-    let a = this.range[1] >= this.m1 ? this.m0 : this.range[0];
-    this.play.textContent = '❚❚';
-    const step = () => {
-      this.range = [a, a + w];
-      this.update();
-      this.onInput(this.range); // graph only while playing; the rest of the page updates on stop
-      if (a + w >= this.m1) return this.stop();
-      a++;
-    };
-    step();
-    this.timer = window.setInterval(step, 1600);
-  }
-
-  private stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = 0;
-    this.play.textContent = '▶';
-    this.onChange(this.range);
-  }
-
   private renderTicks(): void {
-    const n = this.m1 - this.m0 + 1;
-    const every = n <= 13 ? 1 : n <= 26 ? 3 : n <= 60 ? 6 : 12;
+    const width = this.track.clientWidth;
+    if (!width || width === this.tickW) return;
+    this.tickW = width;
+    const n = this.m1 - this.m0;
+    // Smallest calendar-aligned step whose labels fit; years only once the step reaches 12 months.
+    const steps = [1, 2, 3, 6, 12, 24, 60];
+    const fits = (every: number) => (n / every) * (every >= 12 ? 44 : 64) <= width;
+    const every = steps.find(fits) ?? steps[steps.length - 1];
     let html = '';
     for (let m = this.m0; m <= this.m1; m++) {
-      const isJan = m % 12 === 0;
-      if ((m - this.m0) % every !== 0 && !(isJan && every < 12)) continue;
-      const label = isJan || m === this.m0 ? `${monthShort(m)} ’${String(Math.floor(m / 12)).slice(2)}` : monthShort(m);
+      if (m % every !== 0) continue; // aligned to Jan, so Jan is always a tick and never collides with a neighbour
+      const year = Math.floor(m / 12);
+      const label = every >= 12 ? String(year) : m % 12 === 0 ? `${monthShort(m)} ’${String(year).slice(2)}` : monthShort(m);
       html += `<span class="tick" data-m="${m}" style="left:${this.pos(m)}%">${label}</span>`;
     }
     this.ticks.innerHTML = html;
+    this.update();
   }
 
   private update(): void {
